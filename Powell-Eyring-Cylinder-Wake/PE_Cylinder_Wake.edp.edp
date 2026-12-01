@@ -1,0 +1,254 @@
+// Powell-Eyring, Navier-Stokes, Implicit, UNSTEADY FLOW PAST A CIRCULAR CYLINDER (wake), non-Newtonian
+// Adapted from the rectangular-cavity code. Purpose: generate reference data for the PINN
+// (same layout as the repo's cylinder_wake.mat: window x in [1,8], y in [-2,2], 100 x 50 points, 200 snapshots dt=0.1).
+//
+//   1. Geometry: cylinder (D=1, centre at origin) in a rectangular box, instead of the square cavity.
+//   2. Boundary conditions: free stream u=U0, v=0 on inlet/top/bottom, no-slip on cylinder, natural (do-nothing) outlet.
+//   3. Darcy and Forchheimer terms are switched off (the PINN equations have no porous terms).
+//   4. mu macro: a tiny guard (+1.e-12) so that mu is 1 (not 0/0) where the shear rate is exactly zero.
+//   5. Time loop: no steady-state stopping rule (vortex shedding is periodic, never converges). It runs a spin-up
+//      time Tspin, then writes nSnap snapshots every dtSample on the PINN grid.
+//   6. Cavity-specific outputs (profiles at x=0.25..., L2 error norms, rheology files) are not included.
+//   7. Parameter meaning is unchanged: NNLamGcP2 = alpha, Beta = lambda in mu = alpha + (1-alpha) asinh(lambda s)/(lambda s).
+
+verbosity = 0;
+load "iovtk";
+include "ffmatlib.idp";
+load "UMFPACK64";
+
+// Data to fix
+real dt = 0.02;           // time step (dtSample/dt must be an integer)
+real Re = 100;            // nu = 1/Re = 0.01, as in the PINN code (rho = 1, D = 1, U0 = 1)
+real U0 = 1;
+real NNLamGcP2 = 0.5;     // alpha  (ratio infinite-shear / zero-shear viscosity). alpha = 1 gives Newtonian
+real Beta = 3.;           // lambda (CHOSEN so that lambda*s is O(1) in the wake: the Newtonian wake has s ~ 0.3 - 1.2)
+real t = 0;
+
+// Time plan: run Tspin to reach periodic shedding, then record nSnap snapshots dtSample apart (0 ... 19.9)
+real Tspin = 150.;
+real dtSample = 0.1;
+int nSnap = 200;
+int itSpin = floor(Tspin/dt + 0.5);
+int nEvery = floor(dtSample/dt + 0.5);
+
+// Sampling window = the PINN data grid (x fastest, then y; x_i = 1 + 7 i/99, y_j = -2 + 4 j/49)
+real xw0 = 1.0;
+real xw1 = 8.0;
+real yw0 = -2.0;
+real yw1 = 2.0;
+int Nx = 100;
+int Ny = 50;
+
+// Domain: box [x0,x1] x [y0,y1] with a cylinder of radius Rc at the origin
+real x0 = -6.0;
+real x1 = 18.0;
+real y0 = -6.0;
+real y1 = 6.0;
+real Rc = 0.5;
+int ncyl = 80;
+
+// labels: 1 inlet, 2 bottom, 3 outlet, 4 top, 5 cylinder
+border cyl(tt = 0, 2*pi){x = Rc*cos(tt); y = Rc*sin(tt); label = 5;}
+border inlet(tt = 0, 1){x = x0; y = y1 - (y1 - y0)*tt; label = 1;}
+border lower(tt = 0, 1){x = x0 + (x1 - x0)*tt; y = y0; label = 2;}
+border outlet(tt = 0, 1){x = x1; y = y0 + (y1 - y0)*tt; label = 3;}
+border upper(tt = 0, 1){x = x1 - (x1 - x0)*tt; y = y1; label = 4;}
+
+mesh Th = buildmesh(inlet(24) + lower(48) + outlet(24) + upper(48) + cyl(-ncyl));
+
+// Refine near the cylinder and in the wake: element size grows smoothly with distance from the fine block
+real xa = 0., xb = 13., ya = -2.5, yb = 2.5;
+func dcyl = sqrt(x^2 + y^2) - Rc;
+func dbox = sqrt(max(max(xa - x, x - xb), 0.)^2 + max(max(ya - y, y - yb), 0.)^2);
+func hwake = 0.1 + 0.25*dbox;
+func hfun = min(min(0.03 + 0.2*max(dcyl, 0.), hwake), 0.7);
+fespace Ph(Th, P1);
+Ph hs = hfun;
+Th = adaptmesh(Th, hs, IsMetric = 1, nbvx = 100000, hmin = 0.02, hmax = 0.7);
+plot(Th);
+
+fespace Xh(Th, P2); // P1b
+Xh u, v, uold, vold, uh, vh; // Velocity fields
+Xh Umag, muh,gammah;
+fespace Mh(Th, P1);
+Mh phi, psi, pp, ph, pold,q, qh, w;
+
+//----------------------------------
+// parameters and some variables
+//---------------------------------
+Xh hh = hTriangle;
+real Area = Th.area;
+real hM = hh[].max;
+real hm = hh[].min;
+int  nDofXh = Xh.ndof, nDofMh=Mh.ndof;
+
+cout << "number of elements = " << Xh.nt  << "hmax = " << hM  << "hmin = " << hm << endl;
+cout << "number of nodes P2 = " << nDofXh << "number of nodes P1 = " <<  nDofMh << endl;
+
+// Macros
+// ============================================================
+// Gradient components
+// ============================================================
+macro Grad(u1,u2) [dx(u1),dy(u1),dx(u2),dy(u2)] // full gradient
+
+// Velocity gradient entries
+macro grad11(u1,u2) (dx(u1)) //
+macro grad21(u1,u2) (dy(u1)) //
+macro grad12(u1,u2) (dx(u2)) //
+macro grad22(u1,u2) (dy(u2)) //
+
+// ============================================================
+// Rate-of-deformation tensor D = (∇u + ∇u^T)/2
+// ============================================================
+macro D11(u1,u2) (grad11(u1,u2)) //
+macro D22(u1,u2) (grad22(u1,u2)) //
+macro D12(u1,u2) (0.5*(grad12(u1,u2) + grad21(u1,u2))) //
+macro D21(u1,u2) (0.5*(grad12(u1,u2) + grad21(u1,u2))) //
+
+// ============================================================
+// Twice the D entries (2*D_ij) for weak form
+// ============================================================
+macro DD11(u1,u2) (2*D11(u1,u2)) //
+macro DD22(u1,u2) (2*D22(u1,u2)) //
+macro DD12(u1,u2) (2*D12(u1,u2)) //
+macro DD21(u1,u2) (2*D21(u1,u2)) //
+
+// ============================================================
+// Shear rate invariant γ̇ = sqrt(2 D:D)
+// ============================================================
+macro gamma(u1,u2) sqrt( 2*( D11(u1,u2)^2 + D22(u1,u2)^2 + 2*D12(u1,u2)^2 ) ) //
+
+// ============================================================
+// Powell–Eyring viscosity  (CHANGED: +1.e-12 guard so that mu = 1 where the shear rate is exactly 0)
+// ============================================================
+macro mu(u1,u2) (NNLamGcP2 + ((1 - NNLamGcP2)*((asinh(Beta*gamma(u1,u2) + 1.e-12))/(Beta*gamma(u1,u2) + 1.e-12)))) // Powell_Eyring
+
+// ============================================================
+// Weak form viscous bilinear form contribution
+// ∫ (2 μ D(u)) : ∇v
+// ============================================================
+macro aux(u1,u2,v1,v2) (DD11(u1,u2)*grad11(v1,v2) + DD12(u1,u2)*grad12(v1,v2) + DD21(u1,u2)*grad21(v1,v2) + DD22(u1,u2)*grad22(v1,v2)) //
+
+real[int] MP(nDofMh);
+
+// NavierStokes
+problem navierstokes([u, v, pp], [uh, vh, q], solver = UMFPACK) =
+              int2d(Th)((1/dt) * (u*uh + v*vh)
+              + (1/Re)*(mu(uold,vold))*aux(u,v,uh,vh)
+              - (pp*dx(uh) + pp*dy(vh))
+              - q*(dx(u)+dy(v))
+              - pp*q*(0.000001))
+              - int2d(Th)( convect([uold,vold], -dt, uold) * uh/dt)
+              - int2d(Th)( convect([uold,vold], -dt, vold) * vh/dt)
+              + on(1,2,4, u = U0, v = 0.)   // free stream on inlet, bottom, top
+              + on(5, u = 0., v = 0.);      // no-slip on the cylinder; outlet (label 3) is the natural condition
+
+// Stokes problem (initial field)
+ problem Stokes([u, v, pp], [uh, vh, ph], solver = UMFPACK)
+        = int2d(Th)(Grad(u,v)'*Grad(uh,vh))
+        - int2d(Th)(pp*dx(uh) + pp*dy(vh))
+        - int2d(Th)(ph*(dx(u) + dy(v)))
+        - int2d(Th)(1.e-6*pp*ph)
+
+        + on(1,2,4, u = U0, v = 0.)
+        + on(5, u = 0., v = 0.);
+
+Stokes;
+// small asymmetric kick in the wake so that shedding starts in reasonable time
+v = v + 0.1*exp(-((x - 2.)^2 + y^2));
+uold = u;
+vold = v;
+
+//**_______ String ______**//
+
+string s = "NNLamGcP2" + NNLamGcP2 + "Beta" + Beta;
+
+// Create directory (Unix-based systems like Linux or Mac)
+system("rm -rf "+s);
+system("mkdir "+s);
+
+// Record how this data set was made
+{
+  ofstream pf(s + "/params.txt");
+  pf << "Re " << Re << "\nalpha " << NNLamGcP2 << "\nlambda " << Beta << "\ndt " << dt
+     << "\nTspin " << Tspin << "\ndtSample " << dtSample << "\nnSnap " << nSnap
+     << "\nnTriangles " << Th.nt << "\nnDofP2 " << nDofXh << "\nnDofP1 " << nDofMh << endl;
+}
+
+// Output files for the PINN data (see make_mat.py)
+// grid.txt : i j x y   (5000 rows, x fastest)
+// samples.txt : t u v p (one row per grid point per snapshot, same order as grid.txt, snapshots one after another)
+{
+  ofstream gridf(s + "/grid.txt");
+  gridf.precision(12);
+  for (int jy = 0; jy < Ny; jy++) {
+    for (int ix = 0; ix < Nx; ix++) {
+      real xs = xw0 + (xw1 - xw0)*ix/(Nx - 1.);
+      real ys = yw0 + (yw1 - yw0)*jy/(Ny - 1.);
+      gridf << ix << " " << jy << " " << xs << " " << ys << endl;
+    }
+  }
+}
+ofstream snap(s + "/samples.txt");
+snap.precision(12);
+ofstream probe(s + "/probe_v_x3_y0.dat");   // v at (3,0): check that it oscillates periodically before Tspin ends
+
+// Time-Step
+int it = 0;
+int k = 0;
+int niter = itSpin + (nSnap - 1)*nEvery + 1;
+
+while ( (k < nSnap) && (it < niter) ) {
+  t += dt;
+   uold = u;
+   vold = v;
+   pold = pp;
+
+   navierstokes;
+   it++;
+   probe << t << " " << v(3., 0.) << endl;
+
+   if ( (it >= itSpin) && ((it - itSpin) % nEvery == 0) ) {
+      real trec = k*dtSample;
+      for (int jy = 0; jy < Ny; jy++) {
+        for (int ix = 0; ix < Nx; ix++) {
+          real xs = xw0 + (xw1 - xw0)*ix/(Nx - 1.);
+          real ys = yw0 + (yw1 - yw0)*jy/(Ny - 1.);
+          snap << trec << " " << u(xs, ys) << " " << v(xs, ys) << " " << pp(xs, ys) << endl;
+        }
+      }
+      k++;
+      cout << "snapshot " << k << " of " << nSnap << " written at time t = " << t << endl;
+   }
+
+   if (it % 100 == 0) {
+      gammah = gamma(u,v);
+      muh = mu(u,v);
+      Umag = sqrt(u^2 + v^2);
+      cout << "Iteration " << it << " Time " << t << "  max|U| = " << Umag[].max
+           << "  Min(mu) = " << muh[].min << "  Max(mu) = " << muh[].max << endl;
+      real CFLMax = Umag[].max*dt/hm;
+      if (CFLMax > 5) {
+         cout << " WARNING: CFL number too high! Possible instability." << endl;
+      }
+   }
+}
+
+if (k < nSnap) {
+  cout << " WARNING: only " << k << " of " << nSnap << " snapshots written." << endl;
+}
+
+gammah = gamma(u,v);
+muh = mu(u,v);
+savemesh(Th, s + "/PE_wake_mesh_2d.msh");
+ffSaveVh(Th, Xh, s + "/PE_wake_xh_2d.txt");
+ffSaveVh(Th, Mh, s + "/PE_wake_mh_2d.txt");
+ffSaveData(pp, s + "/PE_wake_pressure_2d.txt");
+ffSaveData2(u, v, s + "/PE_wake_ux_uy_2d.txt");
+ffSaveData2(gammah, muh, s + "/PE_wake_gamma_mu_2d.txt");
+
+cout << "Min(mu) = " << muh[].min << "  Max(mu) = " << muh[].max << endl;
+cout << "NbTriangles: " << Th.nt << endl;
+cout << "NbVertices: " << Th.nv << endl;
+cout << "number of nodes P2 = " << nDofXh << endl;
+cout << "number of nodes P1 = " <<  nDofMh << endl;
